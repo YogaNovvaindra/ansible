@@ -1,0 +1,10 @@
+[all]
+# Add your Debian/Ubuntu hosts here, one per line.
+# Example:
+# web01 ansible_host=192.168.1.10 ansible_user=ubuntu
+
+[apt_hosts]
+# Debian/Ubuntu machines targeted by the housekeeping playbook.
+# Example:
+# web01 ansible_host=192.168.1.10 ansible_user=root
+# db01  ansible_host=192.168.1.11 ansible_user=root

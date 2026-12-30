@@ -1,0 +1,21 @@
+# Secrets / local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.vault
+.vault_pass
+secrets.yml
+secrets.yaml
+
+# Local inventory overrides (real host lists if you don't want them public)
+inventory/hosts.ini
+inventory/hosts.local.ini
+inventory/group_vars.local/
+
+# Ansible / OS noise
+*.retry
+*.log
+.DS_Store
+__pycache__/
