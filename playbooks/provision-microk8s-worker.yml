@@ -1,0 +1,111 @@
+---
+- name: Provision - MicroK8s worker node
+  # Targets only [microk8s_workers]. A control-plane host from
+  # [microk8s_control] is used (via delegate_to) to generate the join token
+  # and to confirm the node registered with the cluster.
+  hosts: microk8s_workers
+  gather_facts: false
+  become: true
+
+  vars:
+    # Control plane used to mint the join token. Defaults to the first host
+    # in [microk8s_control]; override with -e microk8s_control_host=<host>.
+    microk8s_control_host: "{{ groups['microk8s_control'][0] }}"
+
+    microk8s_bin: /snap/bin/microk8s
+    # Pin a channel if you want to match the control plane, e.g. 1.32/stable.
+    microk8s_channel: stable
+    microk8s_join_token_ttl: 3600
+    microk8s_ready_timeout: 300
+
+  tasks:
+    - name: Get worker hostname
+      ansible.builtin.command: hostname
+      register: microk8s_hostname
+      changed_when: false
+
+    - name: Set MicroK8s node name
+      ansible.builtin.set_fact:
+        microk8s_node_name: "{{ microk8s_hostname.stdout | trim }}"
+
+    - name: Check whether node is already part of the cluster
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl get node {{ microk8s_node_name }}
+          --ignore-not-found -o name
+      delegate_to: "{{ microk8s_control_host }}"
+      register: microk8s_node_lookup
+      changed_when: false
+
+    - name: Record cluster membership
+      ansible.builtin.set_fact:
+        microk8s_already_joined: "{{ microk8s_node_lookup.stdout | trim | length > 0 }}"
+
+    # --- OS prerequisites ----------------------------------------------------
+    - name: Ensure snapd is installed
+      ansible.builtin.apt:
+        name: snapd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    # --- MicroK8s ------------------------------------------------------------
+    - name: Install MicroK8s snap
+      ansible.builtin.command:
+        cmd: "snap install microk8s --classic --channel={{ microk8s_channel }}"
+        creates: "{{ microk8s_bin }}"
+
+    - name: Add login user to microk8s group
+      ansible.builtin.user:
+        name: "{{ ansible_user | default('root') }}"
+        groups: microk8s
+        append: true
+      when: (ansible_user | default('root')) != 'root'
+
+    - name: Wait for MicroK8s services to be ready
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --wait-ready"
+      changed_when: false
+
+    # --- Join cluster as worker ---------------------------------------------
+    - name: Generate worker join token on control plane
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} add-node --token-ttl {{ microk8s_join_token_ttl }}"
+      delegate_to: "{{ microk8s_control_host }}"
+      register: microk8s_add_node
+      changed_when: false
+      when: not (microk8s_already_joined | bool)
+
+    - name: Extract join endpoint from control-plane output
+      ansible.builtin.set_fact:
+        microk8s_join_endpoint: >-
+          {{ (microk8s_add_node.stdout_lines
+              | select('search', 'microk8s join ')
+              | list
+              | first)
+             | regex_replace('^.*microk8s join\s+(\S+).*$', '\1') }}
+      when: not (microk8s_already_joined | bool)
+
+    - name: Join MicroK8s cluster as a worker
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} join {{ microk8s_join_endpoint }} --worker"
+      changed_when: true
+      when: not (microk8s_already_joined | bool)
+
+    - name: Wait for worker node to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl wait
+          node/{{ microk8s_node_name }}
+          --for=condition=Ready
+          --timeout={{ microk8s_ready_timeout }}s
+      delegate_to: "{{ microk8s_control_host }}"
+      changed_when: false
+
+    - name: Report worker status
+      ansible.builtin.debug:
+        msg: >-
+          {{ microk8s_node_name }} was already joined to the cluster.
+          No changes made.
+      when: microk8s_already_joined | bool

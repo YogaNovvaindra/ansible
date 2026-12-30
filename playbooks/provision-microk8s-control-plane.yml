@@ -1,0 +1,256 @@
+---
+- name: Provision - MicroK8s control plane (DR / fresh cluster)
+  # Targets only [microk8s_control_new], so the production control plane in
+  # [microk8s_control] and existing workers are never touched.
+  hosts: microk8s_control_new
+  gather_facts: false
+  become: true
+
+  vars:
+    microk8s_bin: /snap/bin/microk8s
+    microk8s_channel: latest/stable
+
+    # Pod network CIDR (matches the existing cluster's Calico pool).
+    microk8s_pod_cidr: 10.41.0.0/16
+
+    # Optional advertised node IP (kubelet --node-ip). Leave empty to use
+    # the host's auto-detected address, e.g. for a DR host behind NAT set:
+    #   -e microk8s_node_ip=<external-ip>
+    microk8s_node_ip: ""
+
+    # CoreDNS upstream resolvers. Rendered as one "forward . <upstreams>" line.
+    microk8s_dns_forwarders:
+      - 10.1.1.50
+      - 10.1.1.1
+
+    # Default addons only. Other addons/workloads (cert-manager, MetalLB,
+    # Helm releases, etc.) are expected to be managed by ArgoCD.
+    microk8s_addons:
+      - dns
+      - metrics-server
+
+    # Where the generated admin kubeconfig is saved on the control plane.
+    microk8s_kubeconfig_path: /root/.kube/config
+
+    microk8s_ready_timeout: 300
+
+  tasks:
+    - name: Ensure snapd is installed
+      ansible.builtin.apt:
+        name: snapd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install MicroK8s snap
+      ansible.builtin.command:
+        cmd: "snap install microk8s --classic --channel={{ microk8s_channel }}"
+        creates: "{{ microk8s_bin }}"
+
+    - name: Add login user to microk8s group
+      ansible.builtin.user:
+        name: "{{ ansible_user | default('root') }}"
+        groups: microk8s
+        append: true
+      when: (ansible_user | default('root')) != 'root'
+
+    - name: Wait for initial MicroK8s startup
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --wait-ready"
+      changed_when: false
+
+    # --- Pod CIDR ------------------------------------------------------------
+    - name: Set Calico IP pool CIDR in cni.yaml
+      ansible.builtin.replace:
+        path: /var/snap/microk8s/current/args/cni-network/cni.yaml
+        regexp: '(- name: CALICO_IPV4POOL_CIDR\s+value: )"[^"]*"'
+        replace: '\1"{{ microk8s_pod_cidr }}"'
+      register: microk8s_cni_cidr
+
+    - name: Set kube-proxy cluster CIDR
+      ansible.builtin.lineinfile:
+        path: /var/snap/microk8s/current/args/kube-proxy
+        regexp: '^--cluster-cidr='
+        line: "--cluster-cidr={{ microk8s_pod_cidr }}"
+      register: microk8s_kubeproxy_cidr
+
+    - name: Apply Calico manifest with the configured CIDR
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl apply
+          -f /var/snap/microk8s/current/args/cni-network/cni.yaml
+      register: microk8s_calico_apply
+      changed_when: >-
+        'configured' in microk8s_calico_apply.stdout
+        or 'created' in microk8s_calico_apply.stdout
+
+    # --- Advertised node IP (optional) --------------------------------------
+    - name: Set kubelet advertised node IP
+      ansible.builtin.lineinfile:
+        path: /var/snap/microk8s/current/args/kubelet
+        regexp: '^--node-ip='
+        line: "--node-ip={{ microk8s_node_ip }}"
+      when: microk8s_node_ip | default('') | length > 0
+      register: microk8s_kubelet_node_ip
+
+    - name: Restart MicroK8s to apply CIDR and node IP changes
+      ansible.builtin.command:
+        cmd: snap restart microk8s
+      when: >-
+        microk8s_cni_cidr is changed
+        or microk8s_kubeproxy_cidr is changed
+        or (microk8s_kubelet_node_ip is defined and microk8s_kubelet_node_ip is changed)
+
+    - name: Wait for MicroK8s after restart
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --wait-ready"
+      changed_when: false
+
+    # --- Ensure Calico IP pool uses the configured CIDR ---------------------
+    - name: Check Calico default IP pool CIDR
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl get ippools.crd.projectcalico.org
+          default-ipv4-ippool --ignore-not-found
+          -o jsonpath={.spec.cidr}
+      register: microk8s_calico_pool
+      changed_when: false
+
+    - name: Delete Calico default IP pool with old CIDR
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl delete
+          ippools.crd.projectcalico.org default-ipv4-ippool
+      when: >-
+        microk8s_calico_pool.stdout | trim | length > 0
+        and (microk8s_calico_pool.stdout | trim) != microk8s_pod_cidr
+      register: microk8s_calico_pool_deleted
+
+    - name: Restart calico-node to recreate the IP pool
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system rollout restart
+          daemonset/calico-node
+      when: microk8s_calico_pool_deleted is changed
+
+    - name: Wait for calico-node rollout
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system rollout status
+          daemonset/calico-node --timeout={{ microk8s_ready_timeout }}s
+      when: microk8s_calico_pool_deleted is changed
+      changed_when: false
+
+    - name: Wait for Calico IP pool with configured CIDR
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl get ippools.crd.projectcalico.org
+          default-ipv4-ippool -o jsonpath={.spec.cidr}
+      register: microk8s_calico_pool_final
+      until: microk8s_calico_pool_final.stdout | trim == microk8s_pod_cidr
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    # --- Addons --------------------------------------------------------------
+    - name: Get current MicroK8s addon status
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --format short"
+      register: microk8s_addon_status
+      changed_when: false
+
+    - name: Enable default MicroK8s addons
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} enable {{ item }}"
+      loop: "{{ microk8s_addons }}"
+      when: "('core/' ~ item ~ ': enabled') not in microk8s_addon_status.stdout_lines"
+      changed_when: true
+
+    - name: Wait for MicroK8s addons to be ready
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --wait-ready"
+      changed_when: false
+
+    # --- CoreDNS forwarders --------------------------------------------------
+    - name: Read CoreDNS Corefile
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system get configmap coredns
+          -o jsonpath={.data.Corefile}
+      register: microk8s_coredns_cm
+      changed_when: false
+
+    - name: Build Corefile with configured forwarders
+      ansible.builtin.set_fact:
+        microk8s_coredns_corefile: >-
+          {{ microk8s_coredns_cm.stdout_lines
+             | map('regex_replace', '^\s*forward\s+\.\s+.*$',
+                   '    forward . ' ~ (microk8s_dns_forwarders | join(' ')))
+             | join('\n') }}
+
+    - name: Write CoreDNS patch file
+      ansible.builtin.copy:
+        dest: /tmp/microk8s-coredns-patch.json
+        owner: root
+        group: root
+        mode: "0600"
+        content: "{{ {'data': {'Corefile': microk8s_coredns_corefile}} | to_json }}"
+      when: microk8s_coredns_corefile != (microk8s_coredns_cm.stdout | trim)
+
+    - name: Patch CoreDNS ConfigMap
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system patch configmap coredns
+          --type merge --patch-file /tmp/microk8s-coredns-patch.json
+      register: microk8s_coredns_patch
+      changed_when: "'patched' in microk8s_coredns_patch.stdout"
+      when: microk8s_coredns_corefile != (microk8s_coredns_cm.stdout | trim)
+
+    - name: Restart CoreDNS to load updated Corefile
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system rollout restart
+          deployment/coredns
+      when: microk8s_coredns_patch is changed
+
+    - name: Wait for CoreDNS rollout
+      ansible.builtin.command:
+        cmd: >-
+          {{ microk8s_bin }} kubectl -n kube-system rollout status
+          deployment/coredns --timeout={{ microk8s_ready_timeout }}s
+      when: microk8s_coredns_patch is changed
+      changed_when: false
+
+    # --- Kubeconfig ----------------------------------------------------------
+    - name: Generate admin kubeconfig
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} config"
+      register: microk8s_admin_config
+      changed_when: false
+
+    - name: Ensure kubeconfig directory exists
+      ansible.builtin.file:
+        path: "{{ microk8s_kubeconfig_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Save admin kubeconfig
+      ansible.builtin.copy:
+        dest: "{{ microk8s_kubeconfig_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+        content: "{{ microk8s_admin_config.stdout }}"
+
+    - name: Show final MicroK8s status
+      ansible.builtin.command:
+        cmd: "{{ microk8s_bin }} status --format short"
+      register: microk8s_final_status
+      changed_when: false
+
+    - name: Report final status
+      ansible.builtin.debug:
+        msg: "{{ microk8s_final_status.stdout_lines }}"

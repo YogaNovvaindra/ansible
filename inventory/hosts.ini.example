@@ -14,3 +14,21 @@
 # Move a host here to provision it, then move it to [apt_hosts].
 # Example:
 # newbox ansible_host=192.168.1.20 ansible_user=root
+
+[microk8s_control]
+# Existing MicroK8s control-plane node used to generate worker join tokens.
+# Example:
+# kube-1 ansible_host=10.1.1.11 ansible_user=root
+
+[microk8s_control_new]
+# Fresh/DR MicroK8s control plane to provision from scratch
+# (playbooks/provision-microk8s-control-plane.yml targets ONLY this group).
+# Do not put an existing cluster's control plane here.
+# Example:
+# kube-dr ansible_host=10.1.1.20 ansible_user=root
+
+[microk8s_workers]
+# Fresh nodes to join to the MicroK8s cluster as workers
+# (playbooks/provision-microk8s-worker.yml targets ONLY this group).
+# Example:
+# kube-worker ansible_host=10.1.1.21 ansible_user=root
