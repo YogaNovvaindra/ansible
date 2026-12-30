@@ -8,7 +8,8 @@ Minimal Ansible repo for routine Debian/Ubuntu housekeeping: `apt update`, packa
     .env.example                 # copy to .env (gitignored) for secrets
     scripts/run.sh               # loads .env then runs ansible-playbook
     inventory/hosts.ini          # hosts under [apt_hosts]
-    playbooks/housekeeping.yml   # main housekeeping playbook
+    playbooks/housekeeping.yml   # apt update/upgrade + cleanup
+    playbooks/provision.yml      # fresh machine: btop, swap, zram, cephfs
 
 ## Secrets
 
@@ -40,6 +41,23 @@ Copy `inventory/hosts.ini.example` to `inventory/hosts.ini` and fill in your hos
 3. To reboot hosts when `/var/run/reboot-required` exists:
 
        scripts/run.sh playbooks/housekeeping.yml -e reboot_after_upgrade=true
+
+## Provision a fresh machine
+
+`playbooks/provision.yml` targets **only** the `[new_hosts]` group, so your
+existing `[apt_hosts]` machines are never touched. To provision a new machine:
+
+1. Add it to `[new_hosts]` in `inventory/hosts.ini`
+2. Run:
+
+        # CEPH_ADMIN_SECRET must be set in .env for CephFS
+        scripts/run.sh playbooks/provision.yml
+
+3. After it succeeds, move the host to `[apt_hosts]` (and set
+   `cephfs_enabled=false` for hosts outside the Ceph network if needed).
+
+Provisioned hosts get a marker file `/etc/.ansible-provisioned`; a re-run skips
+them unless `-e force_provision=true` is passed.
 
 ## What it does
 

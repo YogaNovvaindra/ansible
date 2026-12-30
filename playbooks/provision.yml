@@ -1,0 +1,220 @@
+---
+- name: Provision - fresh machine setup
+  # Targets only [new_hosts] in the inventory, so already-provisioned
+  # machines in [apt_hosts] are never touched by this playbook.
+  hosts: new_hosts
+  gather_facts: false
+  become: true
+
+  vars:
+    # Provisioning guard: if this marker exists the host is skipped unless
+    # run with -e force_provision=true.
+    provision_marker: /etc/.ansible-provisioned
+    force_provision: false
+
+    # Swap file
+    swapfile_path: /swapfile
+    swapfile_size_mb: 1024
+
+    # zram
+    zram_algo: zstd
+    zram_percent: 50
+
+    # Sysctl
+    vm_swappiness: 100
+
+    # journald
+    journald_max_use: 100M
+
+    # CephFS (set cephfs_enabled=false with -e to skip, e.g. for hosts
+    # outside the Ceph network). The Ceph admin secret is read from the
+    # CEPH_ADMIN_SECRET environment variable (.env), never from git.
+    cephfs_enabled: true
+    cephfs_mon_hosts: "10.1.1.2:6789,10.1.1.3:6789,10.1.1.4:6789"
+    cephfs_mount_point: /mnt/cephfs
+    cephfs_mds_namespace: cephfs
+    cephfs_admin_user: admin
+
+  tasks:
+    - name: Check whether host is already provisioned
+      ansible.builtin.stat:
+        path: "{{ provision_marker }}"
+      register: provision_marker_stat
+      tags: always
+
+    - name: Report already-provisioned host
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} is already provisioned
+          ({{ provision_marker }} exists) - skipping.
+          Use -e force_provision=true to re-run anyway.
+      when: provision_marker_stat.stat.exists and not (force_provision | bool)
+      tags: always
+
+    - name: Stop processing already-provisioned hosts
+      ansible.builtin.meta: end_host
+      when: provision_marker_stat.stat.exists and not (force_provision | bool)
+      tags: always
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - btop
+          - zram-tools
+          - ncdu
+          - git
+          - rsync
+          - zip
+        state: present
+        force_apt_get: true
+
+    # --- sysctl --------------------------------------------------------------
+    - name: Tune vm.swappiness
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        value: "{{ vm_swappiness }}"
+        sysctl_file: /etc/sysctl.d/99-provision.conf
+        sysctl_set: true
+        state: present
+        reload: true
+
+    # --- journald ------------------------------------------------------------
+    - name: Ensure journald drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Limit journald disk usage
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/99-provision.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Journal]
+          SystemMaxUse={{ journald_max_use }}
+      notify: Restart systemd-journald
+
+    # --- swap file -----------------------------------------------------------
+    - name: Create swap file
+      ansible.builtin.command: "fallocate -l {{ swapfile_size_mb }}M {{ swapfile_path }}"
+      args:
+        creates: "{{ swapfile_path }}"
+
+    - name: Set swap file permissions
+      ansible.builtin.file:
+        path: "{{ swapfile_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Check active swaps
+      ansible.builtin.command: swapon --show=NAME --noheadings
+      register: active_swaps
+      changed_when: false
+
+    - name: Format swap file
+      ansible.builtin.command: "mkswap {{ swapfile_path }}"
+      when: swapfile_path not in active_swaps.stdout_lines
+      changed_when: true
+
+    - name: Enable swap file
+      ansible.builtin.command: "swapon {{ swapfile_path }}"
+      when: swapfile_path not in active_swaps.stdout_lines
+      changed_when: true
+
+    - name: Persist swap file in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "{{ swapfile_path }} none swap sw 0 0"
+        state: present
+
+    # --- zram ----------------------------------------------------------------
+    - name: Configure zramswap
+      ansible.builtin.copy:
+        dest: /etc/default/zramswap
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ALGO={{ zram_algo }}
+          PERCENT={{ zram_percent }}
+      notify: Restart zramswap
+
+    - name: Enable and start zramswap
+      ansible.builtin.service:
+        name: zramswap
+        enabled: true
+        state: started
+
+    # --- CephFS --------------------------------------------------------------
+    - name: Assert Ceph admin secret is provided via environment
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'CEPH_ADMIN_SECRET') | default('') | length > 0
+        fail_msg: >-
+          CEPH_ADMIN_SECRET is not set. Add it to .env and run via
+          scripts/run.sh (or pass -e cephfs_enabled=false).
+        quiet: true
+      when: cephfs_enabled
+      no_log: true
+
+    - name: Install ceph-common
+      ansible.builtin.apt:
+        name: ceph-common
+        state: present
+        force_apt_get: true
+      when: cephfs_enabled
+
+    - name: Ensure CephFS mount point exists
+      ansible.builtin.file:
+        path: "{{ cephfs_mount_point }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: cephfs_enabled
+
+    - name: Configure CephFS mount in fstab and mount it
+      ansible.posix.mount:
+        path: "{{ cephfs_mount_point }}"
+        src: "{{ cephfs_mon_hosts }}:/"
+        fstype: ceph
+        opts: >-
+          name={{ cephfs_admin_user }},secret={{ lookup('env', 'CEPH_ADMIN_SECRET') }},mds_namespace={{ cephfs_mds_namespace }},_netdev,x-systemd.automount
+        state: mounted
+        dump: "0"
+        passno: "0"
+      when: cephfs_enabled
+      no_log: true
+
+    - name: Mark host as provisioned
+      ansible.builtin.copy:
+        dest: "{{ provision_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          Provisioned by ansible playbooks/provision.yml
+          Re-run with: scripts/run.sh playbooks/provision.yml --limit {{ inventory_hostname }} -e force_provision=true
+
+
+  handlers:
+    - name: Restart zramswap
+      ansible.builtin.service:
+        name: zramswap
+        state: restarted
+
+    - name: Restart systemd-journald
+      ansible.builtin.service:
+        name: systemd-journald
+        state: restarted
